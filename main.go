@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/coder/websocket"
 	"golang.org/x/sys/unix"
@@ -15,17 +17,31 @@ func main() {
 		// WebSocket
 		conn, err := websocket.Accept(w, r, nil)
 		if err == nil {
-			ctx := r.Context()
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
 			netConn := websocket.NetConn(ctx, conn, websocket.MessageBinary)
+			defer netConn.Close()
 			file, err := os.OpenFile("/dev/"+r.PathValue("ttyFile"), os.O_RDWR|unix.O_NOCTTY, 0)
 			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
 			defer file.Close()
-			_ = setRaw(int(file.Fd()), unix.B9600)
-			go io.Copy(file, netConn)
-			io.Copy(netConn, file)
+			if err := setRaw(int(file.Fd()), unix.B9600); err != nil {
+				return
+			}
+
+			go keepAlive(ctx, cancel, conn, 30*time.Second)
+
+			done := make(chan struct{}, 2)
+			go func() {
+				_, _ = io.Copy(file, netConn)
+				done <- struct{}{}
+			}()
+			go func() {
+				_, _ = io.Copy(netConn, file)
+				done <- struct{}{}
+			}()
+			<-done
 			return
 		}
 
@@ -42,6 +58,27 @@ func main() {
 		})
 	})
 	http.ListenAndServe(":6901", nil)
+}
+
+func keepAlive(ctx context.Context, cancelCtx context.CancelFunc, conn *websocket.Conn, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pingCtx, cancel := context.WithTimeout(ctx, interval)
+			err := conn.Ping(pingCtx)
+			cancel()
+			if err != nil {
+				cancelCtx()
+				_ = conn.CloseNow()
+				return
+			}
+		}
+	}
 }
 
 // シリアルポートを raw モード（エコー無効・改行変換無効）に設定する関数
